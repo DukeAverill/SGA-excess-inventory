@@ -22,7 +22,24 @@ st.markdown("""
     .stButton>button:hover { background-color: #1a365d; }
 </style>
 """, unsafe_allow_html=True)
+PASSWORD = "Sgallc#2026"  # ← Change this to whatever password you want
 
+def check_password():
+    if "authenticated" not in st.session_state:
+        st.session_state.authenticated = False
+
+    if not st.session_state.authenticated:
+        st.subheader("Sales Team Login")
+        pwd = st.text_input("Password", type="password")
+        if st.button("Enter"):
+            if pwd == PASSWORD:
+                st.session_state.authenticated = True
+                st.rerun()
+            else:
+                st.error("Incorrect password")
+        st.stop()
+
+check_password()
 # --- Setup ---
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
