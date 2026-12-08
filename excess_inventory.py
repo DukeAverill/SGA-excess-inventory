@@ -50,13 +50,12 @@ UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 DB_PATH = "excess_inventory.db"
 
-# Email settings (edit these)
-EMAIL_ENABLED = False  # Set to True after filling in the details below
+EMAIL_ENABLED = False
 SMTP_SERVER = "smtp.gmail.com"
 SMTP_PORT = 587
 SENDER_EMAIL = "your-email@company.com"
 SENDER_PASSWORD = "your-app-password"
-NOTIFY_EMAILS = ["sales@company.com"]  # Add more emails separated by commas
+NOTIFY_EMAILS = ["sales@company.com"]
 
 def send_email(subject, body):
     if not EMAIL_ENABLED:
@@ -144,7 +143,7 @@ def add_item(part_number, brand, description, condition, quantity, location, not
     send_email(f"New Excess Item: {part_number}", 
                f"Part: {part_number}\nBrand: {brand}\nCondition: {condition}\nQty: {quantity}\nLocation: {location}")
 
-def get_available(search=""):
+def get_available(search="", condition_filter=None, location_filter=None):
     conn = get_db()
     query = "SELECT * FROM inventory WHERE status = 'available'"
     params = []
@@ -153,12 +152,26 @@ def get_available(search=""):
                       OR location LIKE ? OR notes LIKE ? OR internal_notes LIKE ?)"""
         s = f"%{search}%"
         params = [s] * 6
+    if condition_filter and condition_filter != "All":
+        query += " AND condition = ?"
+        params.append(condition_filter)
+    if location_filter and location_filter != "All":
+        query += " AND location = ?"
+        params.append(location_filter)
     df = pd.read_sql_query(query, conn, params=params)
     conn.close()
     return df
 
+def get_distinct_locations():
+    conn = get_db()
+    df = pd.read_sql_query("SELECT DISTINCT location FROM inventory WHERE status = 'available' AND location IS NOT NULL AND location != ''", conn)
+    conn.close()
+    return ["All"] + sorted(df["location"].dropna().tolist())
+
 def update_quantity(item_id, new_qty):
     if new_qty < 1:
+        # Auto-remove if quantity hits 0
+        mark_sold(item_id, "System", "Quantity reduced to 0", sold_qty=0, force_delete=True)
         return
     conn = get_db()
     c = conn.cursor()
@@ -166,21 +179,50 @@ def update_quantity(item_id, new_qty):
     conn.commit()
     conn.close()
 
-def mark_sold(item_id, sold_by, sale_notes):
+def mark_sold(item_id, sold_by, sale_notes, sold_qty=None, force_delete=False):
     conn = get_db()
     c = conn.cursor()
     c.execute("SELECT * FROM inventory WHERE id = ?", (item_id,))
     item = c.fetchone()
-    if item:
-        c.execute('''INSERT INTO sold_history 
-                     (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, sold_date, sold_by, sale_notes)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                  (item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7], item[8], item[9], item[10],
-                   datetime.now().strftime("%Y-%m-%d %H:%M"), sold_by, sale_notes))
+    if not item:
+        conn.close()
+        return
+    current_qty = item[5]
+    if sold_qty is None or sold_qty <= 0:
+        sold_qty = current_qty
+    sold_qty = min(sold_qty, current_qty)
+
+    # Record in sold history
+    hist_id = str(uuid.uuid4())
+    c.execute('''INSERT INTO sold_history 
+                 (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, sold_date, sold_by, sale_notes)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+              (hist_id, item[1], item[2], item[3], item[4], sold_qty, item[6], item[7], item[8], item[9], item[10],
+               datetime.now().strftime("%Y-%m-%d %H:%M"), sold_by, sale_notes))
+
+    remaining = current_qty - sold_qty
+    if remaining <= 0 or force_delete:
         c.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
-        conn.commit()
-        send_email(f"Item Sold: {item[1]}", 
-                   f"Part {item[1]} ({item[2]}) was sold by {sold_by}.\nNotes: {sale_notes}")
+    else:
+        c.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (remaining, item_id))
+
+    conn.commit()
+    conn.close()
+    send_email(f"Item Sold: {item[1]}", 
+               f"Part {item[1]} ({item[2]}) — Qty sold: {sold_qty} by {sold_by}.\nNotes: {sale_notes}")
+
+def update_item(item_id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_paths=None):
+    conn = get_db()
+    c = conn.cursor()
+    if image_paths is not None:
+        c.execute('''UPDATE inventory SET part_number=?, brand=?, description=?, condition=?, quantity=?, 
+                     location=?, notes=?, internal_notes=?, price=?, images=? WHERE id=?''',
+                  (part_number, brand, description, condition, quantity, location, notes, internal_notes, price, json.dumps(image_paths), item_id))
+    else:
+        c.execute('''UPDATE inventory SET part_number=?, brand=?, description=?, condition=?, quantity=?, 
+                     location=?, notes=?, internal_notes=?, price=? WHERE id=?''',
+                  (part_number, brand, description, condition, quantity, location, notes, internal_notes, price, item_id))
+    conn.commit()
     conn.close()
 
 def get_sold():
@@ -197,18 +239,36 @@ tab1, tab2, tab3 = st.tabs(["📋 Available", "➕ Add Item", "📜 Sold History
 
 # --- Available ---
 with tab1:
-    search = st.text_input("🔍 Search part #, brand, description, location, notes...")
-    df = get_available(search)
-    
+    # Filters
+    col_f1, col_f2, col_f3 = st.columns(3)
+    with col_f1:
+        condition_filter = st.selectbox("Condition", ["All", "New", "Used", "Incomplete"], key="cond_filter")
+    with col_f2:
+        locations = get_distinct_locations()
+        location_filter = st.selectbox("Location", locations, key="loc_filter")
+    with col_f3:
+        search = st.text_input("🔍 Search part #, brand, description, location, notes...")
+
+    df = get_available(search, condition_filter, location_filter)
+
+    # Stats dashboard
+    if not df.empty:
+        total_items = len(df)
+        total_qty = int(df["quantity"].sum())
+        total_value = (df["price"].fillna(0) * df["quantity"]).sum()
+        st.markdown(f"""
+        **📊 Snapshot:** {total_items} items • {total_qty} total units • Estimated value: **${total_value:,.2f}**
+        """)
+    else:
+        st.info("No items match the current filters.")
+
     col_export, _ = st.columns([1, 4])
     with col_export:
         if not df.empty:
             csv = df.to_csv(index=False).encode('utf-8')
             st.download_button("📥 Export Available (CSV)", csv, "available_inventory.csv", "text/csv")
 
-    if df.empty:
-        st.info("No items found.")
-    else:
+    if not df.empty:
         st.write(f"**{len(df)} item(s)**")
         for _, row in df.iterrows():
             images = json.loads(row["images"]) if row["images"] else []
@@ -246,17 +306,69 @@ with tab1:
                         if st.button("➕", key=f"plus_{row['id']}"):
                             update_quantity(row["id"], row["quantity"] + 1)
                             st.rerun()
-                    
+
+                    # Edit button
+                    if st.button("✏️ Edit", key=f"edit_{row['id']}"):
+                        st.session_state.edit_id = row["id"]
+                        st.rerun()
+
+                    # Mark Sold form (partial quantity)
                     with st.form(key=f"sold_{row['id']}"):
                         sold_by = st.text_input("Sold by", key=f"by_{row['id']}")
                         sale_notes = st.text_input("Sale notes", key=f"sn_{row['id']}")
+                        sold_qty = st.number_input("Qty sold", min_value=1, max_value=int(row["quantity"]), value=int(row["quantity"]), key=f"qty_{row['id']}")
                         if st.form_submit_button("✅ Mark Sold"):
                             if sold_by.strip():
-                                mark_sold(row["id"], sold_by, sale_notes)
+                                mark_sold(row["id"], sold_by, sale_notes, sold_qty)
                                 st.success("Marked sold!")
                                 st.rerun()
                             else:
                                 st.error("Enter who sold it")
+
+# Edit form (shown when an item is selected for editing)
+if "edit_id" in st.session_state and st.session_state.edit_id:
+    edit_id = st.session_state.edit_id
+    conn = get_db()
+    edit_row = pd.read_sql_query("SELECT * FROM inventory WHERE id = ?", conn, params=(edit_id,))
+    conn.close()
+    if not edit_row.empty:
+        er = edit_row.iloc[0]
+        st.subheader(f"✏️ Editing: {er['part_number']}")
+        with st.form("edit_form"):
+            c1, c2 = st.columns(2)
+            with c1:
+                e_part = st.text_input("Part Number *", value=er["part_number"] or "")
+                e_brand = st.text_input("Brand / Manufacturer", value=er["brand"] or "")
+                e_condition = st.selectbox("Condition *", ["New", "Used", "Incomplete"], index=["New", "Used", "Incomplete"].index(er["condition"]) if er["condition"] in ["New", "Used", "Incomplete"] else 0)
+                e_quantity = st.number_input("Quantity", min_value=1, value=int(er["quantity"]))
+            with c2:
+                e_location = st.text_input("Location", value=er["location"] or "")
+                e_price = st.number_input("Asking Price", min_value=0.0, value=float(er["price"] or 0.0), step=0.01)
+            e_description = st.text_area("Description", value=er["description"] or "")
+            e_notes = st.text_area("Notes (visible to sales)", value=er["notes"] or "")
+            e_internal = st.text_area("Internal Notes (private)", value=er["internal_notes"] or "")
+            e_uploaded = st.file_uploader("Replace / Add Photos (leave empty to keep existing)", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True, key="edit_upload")
+
+            col_save, col_cancel = st.columns(2)
+            with col_save:
+                if st.form_submit_button("💾 Save Changes", type="primary"):
+                    if not e_part.strip():
+                        st.error("Part number is required")
+                    else:
+                        new_paths = None
+                        if e_uploaded:
+                            new_paths = save_images(e_uploaded)
+                        update_item(edit_id, e_part.strip(), e_brand, e_description, e_condition, int(e_quantity),
+                                    e_location, e_notes, e_internal, e_price if e_price > 0 else None, new_paths)
+                        st.success("Item updated!")
+                        del st.session_state.edit_id
+                        st.rerun()
+            with col_cancel:
+                if st.form_submit_button("Cancel"):
+                    del st.session_state.edit_id
+                    st.rerun()
+    else:
+        del st.session_state.edit_id
 
 # --- Add Item ---
 with tab2:
