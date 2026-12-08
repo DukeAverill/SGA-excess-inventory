@@ -2,13 +2,16 @@ import streamlit as st
 import sqlite3
 import pandas as pd
 from datetime import datetime
-from PIL import Image
 import os
 import uuid
+import json
+import smtplib
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+
 # ---------- CONFIG & BRANDING ----------
 st.set_page_config(page_title="SGA Excess Inventory", page_icon="📦", layout="wide")
 
-# Display logo
 try:
     st.image("SGA New Logo resized 9 13 24.jpg", width=250)
 except:
@@ -22,12 +25,13 @@ st.markdown("""
     .stButton>button:hover { background-color: #1a365d; }
 </style>
 """, unsafe_allow_html=True)
-PASSWORD = "Sgallc#2026"  # ← Change this to whatever password you want
+
+# ---------- SIMPLE PASSWORD ----------
+PASSWORD = "Sgallc#2026"
 
 def check_password():
     if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
-
     if not st.session_state.authenticated:
         st.subheader("Sales Team Login")
         pwd = st.text_input("Password", type="password")
@@ -40,14 +44,39 @@ def check_password():
         st.stop()
 
 check_password()
-# --- Setup ---
+
+# ---------- SETUP ----------
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 DB_PATH = "excess_inventory.db"
 
+# Email settings (edit these)
+EMAIL_ENABLED = False  # Set to True after filling in the details below
+SMTP_SERVER = "smtp.gmail.com"
+SMTP_PORT = 587
+SENDER_EMAIL = "your-email@company.com"
+SENDER_PASSWORD = "your-app-password"
+NOTIFY_EMAILS = ["sales@company.com"]  # Add more emails separated by commas
+
+def send_email(subject, body):
+    if not EMAIL_ENABLED:
+        return
+    try:
+        msg = MIMEMultipart()
+        msg["From"] = SENDER_EMAIL
+        msg["To"] = ", ".join(NOTIFY_EMAILS)
+        msg["Subject"] = subject
+        msg.attach(MIMEText(body, "plain"))
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
+        server.starttls()
+        server.login(SENDER_EMAIL, SENDER_PASSWORD)
+        server.send_message(msg)
+        server.quit()
+    except Exception as e:
+        st.warning(f"Email failed: {e}")
+
 def get_db():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-    return conn
+    return sqlite3.connect(DB_PATH, check_same_thread=False)
 
 def init_db():
     conn = get_db()
@@ -55,24 +84,30 @@ def init_db():
     c.execute('''CREATE TABLE IF NOT EXISTS inventory (
         id TEXT PRIMARY KEY,
         part_number TEXT,
+        brand TEXT,
         description TEXT,
         condition TEXT,
         quantity INTEGER,
+        location TEXT,
         notes TEXT,
+        internal_notes TEXT,
         price REAL,
-        image_path TEXT,
+        images TEXT,
         added_date TEXT,
         status TEXT DEFAULT 'available'
     )''')
     c.execute('''CREATE TABLE IF NOT EXISTS sold_history (
         id TEXT PRIMARY KEY,
         part_number TEXT,
+        brand TEXT,
         description TEXT,
         condition TEXT,
         quantity INTEGER,
+        location TEXT,
         notes TEXT,
+        internal_notes TEXT,
         price REAL,
-        image_path TEXT,
+        images TEXT,
         sold_date TEXT,
         sold_by TEXT,
         sale_notes TEXT
@@ -82,154 +117,183 @@ def init_db():
 
 init_db()
 
-# --- Helper functions ---
-def save_image(uploaded_file):
-    if uploaded_file is None:
-        return None
-    ext = uploaded_file.name.split('.')[-1]
-    filename = f"{uuid.uuid4()}.{ext}"
-    path = os.path.join(UPLOAD_DIR, filename)
-    with open(path, "wb") as f:
-        f.write(uploaded_file.getbuffer())
-    return path
+def save_images(uploaded_files):
+    paths = []
+    if uploaded_files:
+        for f in uploaded_files:
+            ext = f.name.split('.')[-1].lower()
+            if ext in ["jpg", "jpeg", "png", "webp"]:
+                filename = f"{uuid.uuid4()}.{ext}"
+                path = os.path.join(UPLOAD_DIR, filename)
+                with open(path, "wb") as out:
+                    out.write(f.getbuffer())
+                paths.append(path)
+    return paths
 
-def add_item(part_number, description, condition, quantity, notes, price, image_path):
+def add_item(part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_paths):
     conn = get_db()
     c = conn.cursor()
     item_id = str(uuid.uuid4())
     c.execute('''INSERT INTO inventory 
-                 (id, part_number, description, condition, quantity, notes, price, image_path, added_date, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-              (item_id, part_number, description, condition, quantity, notes, price, image_path, 
-               datetime.now().strftime("%Y-%m-%d %H:%M"), "available"))
+                 (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, added_date, status)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+              (item_id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price,
+               json.dumps(image_paths), datetime.now().strftime("%Y-%m-%d %H:%M"), "available"))
     conn.commit()
     conn.close()
+    send_email(f"New Excess Item: {part_number}", 
+               f"Part: {part_number}\nBrand: {brand}\nCondition: {condition}\nQty: {quantity}\nLocation: {location}")
 
-def get_available_items(condition_filter="All", search=""):
+def get_available(search=""):
     conn = get_db()
     query = "SELECT * FROM inventory WHERE status = 'available'"
     params = []
-    if condition_filter != "All":
-        query += " AND condition = ?"
-        params.append(condition_filter)
     if search:
-        query += " AND (part_number LIKE ? OR description LIKE ?)"
-        params.extend([f"%{search}%", f"%{search}%"])
+        query += """ AND (part_number LIKE ? OR brand LIKE ? OR description LIKE ? 
+                      OR location LIKE ? OR notes LIKE ? OR internal_notes LIKE ?)"""
+        s = f"%{search}%"
+        params = [s] * 6
     df = pd.read_sql_query(query, conn, params=params)
     conn.close()
     return df
 
-def mark_as_sold(item_id, sold_by, sale_notes):
+def update_quantity(item_id, new_qty):
+    if new_qty < 1:
+        return
     conn = get_db()
     c = conn.cursor()
-    # Get the item
+    c.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_qty, item_id))
+    conn.commit()
+    conn.close()
+
+def mark_sold(item_id, sold_by, sale_notes):
+    conn = get_db()
+    c = conn.cursor()
     c.execute("SELECT * FROM inventory WHERE id = ?", (item_id,))
     item = c.fetchone()
     if item:
         c.execute('''INSERT INTO sold_history 
-                     (id, part_number, description, condition, quantity, notes, price, image_path, sold_date, sold_by, sale_notes)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                  (item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7],
+                     (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, sold_date, sold_by, sale_notes)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                  (item[0], item[1], item[2], item[3], item[4], item[5], item[6], item[7], item[8], item[9], item[10],
                    datetime.now().strftime("%Y-%m-%d %H:%M"), sold_by, sale_notes))
         c.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
         conn.commit()
+        send_email(f"Item Sold: {item[1]}", 
+                   f"Part {item[1]} ({item[2]}) was sold by {sold_by}.\nNotes: {sale_notes}")
     conn.close()
 
-def get_sold_history():
+def get_sold():
     conn = get_db()
     df = pd.read_sql_query("SELECT * FROM sold_history ORDER BY sold_date DESC", conn)
     conn.close()
     return df
 
-# --- UI ---
-st.title("📦 Excess Inventory Clearance")
-st.caption("Sales team tool — see what we need to move and mark items as sold")
+# ---------- UI ----------
+st.title("Excess Inventory Clearance")
+st.caption("Sales team tool")
 
-tab1, tab2, tab3 = st.tabs(["📋 Available Inventory", "➕ Add New Item", "📜 Sold History"])
+tab1, tab2, tab3 = st.tabs(["📋 Available", "➕ Add Item", "📜 Sold History"])
 
-# --- Tab 1: Available Inventory ---
+# --- Available ---
 with tab1:
-    col1, col2 = st.columns([2, 1])
-    with col1:
-        search = st.text_input("🔍 Search by part number or description")
-    with col2:
-        condition_filter = st.selectbox("Filter by Condition", ["All", "New", "Used", "Incomplete"])
-
-    df = get_available_items(condition_filter, search)
+    search = st.text_input("🔍 Search part #, brand, description, location, notes...")
+    df = get_available(search)
     
+    col_export, _ = st.columns([1, 4])
+    with col_export:
+        if not df.empty:
+            csv = df.to_csv(index=False).encode('utf-8')
+            st.download_button("📥 Export Available (CSV)", csv, "available_inventory.csv", "text/csv")
+
     if df.empty:
-        st.info("No items match your search. Add some excess inventory!")
+        st.info("No items found.")
     else:
-        st.write(f"**{len(df)} item(s) available**")
-        
-        # Display as cards
-        for idx, row in df.iterrows():
+        st.write(f"**{len(df)} item(s)**")
+        for _, row in df.iterrows():
+            images = json.loads(row["images"]) if row["images"] else []
             with st.container(border=True):
-                cols = st.columns([1, 3, 2])
+                cols = st.columns([1.2, 3, 1.5])
                 with cols[0]:
-                    if row['image_path'] and os.path.exists(row['image_path']):
-                        st.image(row['image_path'], width=150)
+                    if images:
+                        st.image(images[0], width=140)
+                        if len(images) > 1:
+                            with st.expander(f"+{len(images)-1} more"):
+                                for img in images[1:]:
+                                    st.image(img, width=120)
                     else:
                         st.write("📷 No photo")
                 with cols[1]:
-                    st.subheader(row['part_number'] or "No Part #")
-                    st.write(f"**{row['description']}**")
-                    st.write(f"Condition: **{row['condition']}** | Qty: **{row['quantity']}**")
-                    if row['price']:
-                        st.write(f"Price: ${row['price']:.2f}")
-                    if row['notes']:
-                        st.caption(row['notes'])
-                    st.caption(f"Added: {row['added_date']}")
+                    st.subheader(row["part_number"] or "—")
+                    st.write(f"**{row['brand'] or ''}** — {row['description'] or ''}")
+                    st.write(f"Condition: **{row['condition']}** | Location: **{row['location'] or '—'}**")
+                    if row["price"]:
+                        st.write(f"Asking: **${row['price']:.2f}**")
+                    if row["notes"]:
+                        st.caption(f"Notes: {row['notes']}")
+                    if row["internal_notes"]:
+                        st.caption(f"🔒 Internal: {row['internal_notes']}")
                 with cols[2]:
+                    # Quantity adjust
+                    qcol1, qcol2, qcol3 = st.columns(3)
+                    with qcol1:
+                        if st.button("➖", key=f"minus_{row['id']}"):
+                            update_quantity(row["id"], row["quantity"] - 1)
+                            st.rerun()
+                    with qcol2:
+                        st.write(f"**{row['quantity']}**")
+                    with qcol3:
+                        if st.button("➕", key=f"plus_{row['id']}"):
+                            update_quantity(row["id"], row["quantity"] + 1)
+                            st.rerun()
+                    
                     with st.form(key=f"sold_{row['id']}"):
                         sold_by = st.text_input("Sold by", key=f"by_{row['id']}")
-                        sale_notes = st.text_input("Sale notes", key=f"notes_{row['id']}")
-                        if st.form_submit_button("✅ Mark as Sold / Used", type="primary"):
-                            if sold_by:
-                                mark_as_sold(row['id'], sold_by, sale_notes)
-                                st.success("Item marked as sold and removed from inventory!")
+                        sale_notes = st.text_input("Sale notes", key=f"sn_{row['id']}")
+                        if st.form_submit_button("✅ Mark Sold"):
+                            if sold_by.strip():
+                                mark_sold(row["id"], sold_by, sale_notes)
+                                st.success("Marked sold!")
                                 st.rerun()
                             else:
-                                st.error("Please enter who sold it.")
+                                st.error("Enter who sold it")
 
-# --- Tab 2: Add New Item ---
+# --- Add Item ---
 with tab2:
-    with st.form("add_item_form", clear_on_submit=True):
-        st.subheader("Add Excess Inventory Item")
-        part_number = st.text_input("Part Number *")
-        description = st.text_area("Description / Name")
-        col_a, col_b = st.columns(2)
-        with col_a:
+    with st.form("add_form", clear_on_submit=True):
+        st.subheader("Add Excess Item")
+        c1, c2 = st.columns(2)
+        with c1:
+            part_number = st.text_input("Part Number *")
+            brand = st.text_input("Brand / Manufacturer")
             condition = st.selectbox("Condition *", ["New", "Used", "Incomplete"])
             quantity = st.number_input("Quantity", min_value=1, value=1)
-        with col_b:
-            price = st.number_input("Asking Price (optional)", min_value=0.0, value=0.0, step=0.01)
-        notes = st.text_area("Notes (condition details, location, etc.)")
-        uploaded_file = st.file_uploader("Photo of the part", type=["jpg", "jpeg", "png", "webp"])
+        with c2:
+            location = st.text_input("Location")
+            price = st.number_input("Asking Price", min_value=0.0, value=0.0, step=0.01)
+        description = st.text_area("Description")
+        notes = st.text_area("Notes (visible to sales)")
+        internal_notes = st.text_area("Internal Notes (private)")
+        uploaded_files = st.file_uploader("Photos", type=["jpg", "jpeg", "png", "webp"], accept_multiple_files=True)
         
-        submitted = st.form_submit_button("Add to Inventory", type="primary")
-        if submitted:
-            if not part_number:
-                st.error("Part number is required.")
+        if st.form_submit_button("Add to Inventory", type="primary"):
+            if not part_number.strip():
+                st.error("Part number is required")
             else:
-                image_path = save_image(uploaded_file)
-                add_item(part_number, description, condition, quantity, notes, price if price > 0 else None, image_path)
-                st.success(f"Added {part_number}!")
+                paths = save_images(uploaded_files)
+                add_item(part_number.strip(), brand, description, condition, int(quantity), 
+                         location, notes, internal_notes, price if price > 0 else None, paths)
+                st.success("Item added!")
                 st.rerun()
 
-# --- Tab 3: Sold History ---
+# --- Sold History ---
 with tab3:
-    sold_df = get_sold_history()
-    if sold_df.empty:
-        st.info("No items sold yet.")
+    sold_df = get_sold()
+    if not sold_df.empty:
+        csv_sold = sold_df.to_csv(index=False).encode('utf-8')
+        st.download_button("📥 Export Sold History (CSV)", csv_sold, "sold_history.csv", "text/csv")
+        st.dataframe(sold_df[["sold_date", "part_number", "brand", "description", "condition", 
+                              "quantity", "location", "sold_by", "sale_notes", "price"]], 
+                     use_container_width=True, hide_index=True)
     else:
-        st.dataframe(
-            sold_df[["sold_date", "part_number", "description", "condition", "quantity", "sold_by", "sale_notes", "price"]],
-            use_container_width=True,
-            hide_index=True
-        )
-        # Optional: show images in history if wanted
-        st.caption("Full history is stored. Images are kept with the records.")
-
-st.divider()
-st.caption("Tip: Bookmark this page for the sales team. Data is saved automatically in the database file.")
+        st.info("No sold items yet.")
