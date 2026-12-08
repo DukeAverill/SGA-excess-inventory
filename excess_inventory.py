@@ -23,9 +23,7 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-
 # --- Setup ---
-st.set_page_config(page_title="Excess Inventory Clearance", page_icon="📦", layout="wide")
 UPLOAD_DIR = "uploads"
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 DB_PATH = "excess_inventory.db"
