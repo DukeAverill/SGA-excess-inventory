@@ -5,6 +5,24 @@ from datetime import datetime
 from PIL import Image
 import os
 import uuid
+# ---------- CONFIG & BRANDING ----------
+st.set_page_config(page_title="SGA Excess Inventory", page_icon="📦", layout="wide")
+
+# Display logo
+try:
+    st.image("SGA New Logo resized 9 13 24.jpg", width=250)
+except:
+    st.title("SGA Excess Inventory")
+
+st.markdown("""
+<style>
+    .stApp { background-color: #f4f6f9; }
+    h1, h2, h3 { color: #0a2540; }
+    .stButton>button { background-color: #0a2540; color: white; border-radius: 6px; }
+    .stButton>button:hover { background-color: #1a365d; }
+</style>
+""", unsafe_allow_html=True)
+
 
 # --- Setup ---
 st.set_page_config(page_title="Excess Inventory Clearance", page_icon="📦", layout="wide")
