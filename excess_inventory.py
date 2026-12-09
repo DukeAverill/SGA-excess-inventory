@@ -73,7 +73,7 @@ def save_images(uploaded_files):
     
     if errors:
         st.error("Upload failed:\n" + "\n".join(errors))
-        st.stop()  # Stops so the error stays on screen
+        st.stop()
     return urls
 
 def add_item(part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_urls):
@@ -93,7 +93,7 @@ def add_item(part_number, brand, description, condition, quantity, location, not
     supabase.table("inventory").insert(data).execute()
 
 def get_available(search="", condition_filter=None, location_filter=None):
-    query = supabase.table("inventory").select("*").eq("status", "available")
+    query = supabase.table("inventory").select("*").in_("status", ["available", "loaned"])
     if condition_filter and condition_filter != "All":
         query = query.eq("condition", condition_filter)
     if location_filter and location_filter != "All":
@@ -114,7 +114,7 @@ def get_available(search="", condition_filter=None, location_filter=None):
     return df
 
 def get_distinct_locations():
-    response = supabase.table("inventory").select("location").eq("status", "available").execute()
+    response = supabase.table("inventory").select("location").in_("status", ["available", "loaned"]).execute()
     locs = sorted(set(r["location"] for r in response.data if r.get("location")))
     return ["All"] + locs
 
@@ -172,6 +172,23 @@ def update_item(item_id, part_number, brand, description, condition, quantity, l
         data["images"] = json.dumps(image_urls)
     supabase.table("inventory").update(data).eq("id", item_id).execute()
 
+def mark_loaned(item_id, loaned_to):
+    note = f"Loaned to: {loaned_to}"
+    supabase.table("inventory").update({
+        "status": "loaned",
+        "notes": note
+    }).eq("id", item_id).execute()
+
+def mark_returned(item_id):
+    supabase.table("inventory").update({
+        "status": "available",
+        "notes": ""
+    }).eq("id", item_id).execute()
+
+def part_exists(part_number):
+    response = supabase.table("inventory").select("id").eq("part_number", part_number).execute()
+    return len(response.data) > 0
+
 def get_sold():
     response = supabase.table("sold_history").select("*").order("sold_date", desc=True).execute()
     return pd.DataFrame(response.data)
@@ -182,11 +199,13 @@ st.caption("Sales team tool")
 
 tab1, tab2, tab3 = st.tabs(["📋 Available", "➕ Add Item", "📜 Sold History"])
 
+CONDITIONS = ["New", "Used", "Incomplete", "Loaner"]
+
 # --- Available ---
 with tab1:
     col_f1, col_f2, col_f3 = st.columns(3)
     with col_f1:
-        condition_filter = st.selectbox("Condition", ["All", "New", "Used", "Incomplete"], key="cond_filter")
+        condition_filter = st.selectbox("Condition", ["All"] + CONDITIONS, key="cond_filter")
     with col_f2:
         locations = get_distinct_locations()
         location_filter = st.selectbox("Location", locations, key="loc_filter")
@@ -224,7 +243,8 @@ with tab1:
                 with cols[1]:
                     st.subheader(row["part_number"] or "—")
                     st.write(f"**{row['brand'] or ''}** — {row['description'] or ''}")
-                    st.write(f"Condition: **{row['condition']}** | Location: **{row['location'] or '—'}**")
+                    status_display = "🔴 Loaned" if row["status"] == "loaned" else ""
+                    st.write(f"Condition: **{row['condition']}** {status_display} | Location: **{row['location'] or '—'}**")
                     if row["price"]:
                         st.write(f"Asking: **${row['price']:.2f}**")
                     if row["notes"]:
@@ -247,6 +267,23 @@ with tab1:
                     if st.button("✏️ Edit", key=f"edit_{row['id']}"):
                         st.session_state.edit_id = row["id"]
                         st.rerun()
+
+                    # Loaner / Loaned buttons
+                    if row["condition"] == "Loaner" and row["status"] != "loaned":
+                        with st.form(key=f"loan_{row['id']}"):
+                            loaned_to = st.text_input("Loaned to", key=f"loanedto_{row['id']}")
+                            if st.form_submit_button("📦 Mark as Loaned"):
+                                if loaned_to.strip():
+                                    mark_loaned(row["id"], loaned_to.strip())
+                                    st.success("Marked as loaned!")
+                                    st.rerun()
+                                else:
+                                    st.error("Enter who it was loaned to")
+                    elif row["status"] == "loaned":
+                        if st.button("✅ Mark as Returned", key=f"return_{row['id']}"):
+                            mark_returned(row["id"])
+                            st.success("Marked as returned!")
+                            st.rerun()
 
                     with st.form(key=f"sold_{row['id']}"):
                         sold_by = st.text_input("Sold by", key=f"by_{row['id']}")
@@ -272,7 +309,7 @@ if "edit_id" in st.session_state and st.session_state.edit_id:
             with c1:
                 e_part = st.text_input("Part Number *", value=er["part_number"] or "")
                 e_brand = st.text_input("Brand / Manufacturer", value=er["brand"] or "")
-                e_condition = st.selectbox("Condition *", ["New", "Used", "Incomplete"], index=["New", "Used", "Incomplete"].index(er["condition"]) if er["condition"] in ["New", "Used", "Incomplete"] else 0)
+                e_condition = st.selectbox("Condition *", CONDITIONS, index=CONDITIONS.index(er["condition"]) if er["condition"] in CONDITIONS else 0)
                 e_quantity = st.number_input("Quantity", min_value=1, value=int(er["quantity"]))
             with c2:
                 e_location = st.text_input("Location", value=er["location"] or "")
@@ -305,13 +342,21 @@ if "edit_id" in st.session_state and st.session_state.edit_id:
 
 # --- Add Item ---
 with tab2:
+    st.subheader("Check if part already exists")
+    check_part = st.text_input("Type part number to check", key="check_part")
+    if check_part:
+        if part_exists(check_part.strip()):
+            st.warning(f"Part number **{check_part}** already exists in inventory.")
+        else:
+            st.success(f"Part number **{check_part}** is not in the system yet.")
+
     with st.form("add_form", clear_on_submit=True):
         st.subheader("Add Excess Item")
         c1, c2 = st.columns(2)
         with c1:
             part_number = st.text_input("Part Number *")
             brand = st.text_input("Brand / Manufacturer")
-            condition = st.selectbox("Condition *", ["New", "Used", "Incomplete"])
+            condition = st.selectbox("Condition *", CONDITIONS)
             quantity = st.number_input("Quantity", min_value=1, value=1)
         with c2:
             location = st.text_input("Location")
@@ -324,6 +369,8 @@ with tab2:
         if st.form_submit_button("Add to Inventory", type="primary"):
             if not part_number.strip():
                 st.error("Part number is required")
+            elif part_exists(part_number.strip()):
+                st.error(f"Part number **{part_number}** already exists. Use the search above or edit the existing item.")
             else:
                 urls = save_images(uploaded_files)
                 add_item(part_number.strip(), brand, description, condition, int(quantity), 
