@@ -27,8 +27,6 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 # ---------- SIMPLE PASSWORD ----------
-PASSWORD = "Sgallc#2026"
-
 def check_password():
     if "authenticated" not in st.session_state:
         st.session_state.authenticated = False
