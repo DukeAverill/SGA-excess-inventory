@@ -49,19 +49,30 @@ BUCKET = "inventory-images"
 
 def save_images(uploaded_files):
     urls = []
-    if uploaded_files:
-        for f in uploaded_files:
-            ext = f.name.split('.')[-1].lower()
-            if ext in ["jpg", "jpeg", "png", "webp"]:
-                filename = f"{uuid.uuid4()}.{ext}"
-                path = f"items/{filename}"
-                supabase.storage.from_(BUCKET).upload(
-                    path=path,
-                    file=f.getvalue(),
-                    file_options={"content-type": f.type or "image/jpeg"}
-                )
-                public_url = supabase.storage.from_(BUCKET).get_public_url(path)
-                urls.append(public_url)
+    if not uploaded_files:
+        return urls
+    for f in uploaded_files:
+        try:
+            ext = f.name.split('.')[-1].lower() if '.' in f.name else 'jpg'
+            if ext not in ["jpg", "jpeg", "png", "webp"]:
+                ext = "jpg"
+            filename = f"{uuid.uuid4()}.{ext}"
+            path = f"items/{filename}"
+            
+            # Upload
+            supabase.storage.from_(BUCKET).upload(
+                path=path,
+                file=f.getvalue(),
+                file_options={"content-type": f.type or "image/jpeg", "upsert": "true"}
+            )
+            
+            # Get public URL
+            public_url = supabase.storage.from_(BUCKET).get_public_url(path)
+            urls.append(public_url)
+            st.success(f"Uploaded {f.name}")
+        except Exception as e:
+            st.error(f"Failed to upload {f.name}: {e}")
+    return urls
     return urls
 
 def add_item(part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_urls):
