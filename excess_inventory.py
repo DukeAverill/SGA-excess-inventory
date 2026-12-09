@@ -113,6 +113,14 @@ def init_db():
 
 init_db()
 
+# Extra safety: make sure tables exist before the UI runs
+try:
+    conn = get_db()
+    conn.execute("SELECT 1 FROM inventory LIMIT 1")
+    conn.close()
+except:
+    init_db()  # Re-create if something went wrong
+
 def save_images(uploaded_files):
     paths = []
     if uploaded_files:
@@ -160,10 +168,18 @@ def get_available(search="", condition_filter=None, location_filter=None):
     return df
 
 def get_distinct_locations():
-    conn = get_db()
-    df = pd.read_sql_query("SELECT DISTINCT location FROM inventory WHERE status = 'available' AND location IS NOT NULL AND location != ''", conn)
-    conn.close()
-    return ["All"] + sorted(df["location"].dropna().tolist())
+    try:
+        conn = get_db()
+        df = pd.read_sql_query(
+            "SELECT DISTINCT location FROM inventory WHERE status = 'available' AND location IS NOT NULL AND location != ''",
+            conn
+        )
+        conn.close()
+        locs = sorted(df["location"].dropna().tolist())
+        return ["All"] + locs
+    except Exception:
+        # Table doesn't exist yet or DB is empty — return a safe default
+        return ["All"]
 
 def update_quantity(item_id, new_qty):
     if new_qty < 1:
