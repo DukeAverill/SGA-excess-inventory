@@ -264,7 +264,7 @@ if "edit_id" in st.session_state and st.session_state.edit_id:
                 e_quantity = st.number_input("Quantity", min_value=1, value=int(er["quantity"]))
             with c2:
                 e_location = st.text_input("Location", value=er["location"] or "")
-                e_price = st.number_input("Asking Price", min_value=0.0, value=float(er["price"] or 0.0), step=0.01)
+               e_price = st.number_input("Asking Price (enter number only, e.g. 2.00 for $2.00)", min_value=0.0, value=float(er["price"] or 0.0), step=0.01)
             e_description = st.text_area("Description", value=er["description"] or "")
             e_notes = st.text_area("Notes (visible to sales)", value=er["notes"] or "")
             e_internal = st.text_area("Internal Notes (private)", value=er["internal_notes"] or "")
@@ -303,7 +303,7 @@ with tab2:
             quantity = st.number_input("Quantity", min_value=1, value=1)
         with c2:
             location = st.text_input("Location")
-            price = st.number_input("Asking Price", min_value=0.0, value=0.0, step=0.01)
+            price = st.number_input("Asking Price (enter number only, e.g. 2.00 for $2.00)", min_value=0.0, value=0.0, step=0.01)
         description = st.text_area("Description")
         notes = st.text_area("Notes (visible to sales)")
         internal_notes = st.text_area("Internal Notes (private)")
