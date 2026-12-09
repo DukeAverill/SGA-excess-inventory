@@ -25,7 +25,6 @@ st.markdown("""
     .stButton>button:hover { background-color: #1a365d; }
 </style>
 """, unsafe_allow_html=True)
-
 # ---------- SIMPLE PASSWORD ----------
 def check_password():
     if "authenticated" not in st.session_state:
@@ -34,7 +33,7 @@ def check_password():
         st.subheader("Sales Team Login")
         pwd = st.text_input("Password", type="password")
         if st.button("Enter"):
-            if pwd == PASSWORD:
+            if pwd == st.secrets["password"]:
                 st.session_state.authenticated = True
                 st.rerun()
             else:
