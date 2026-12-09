@@ -289,7 +289,9 @@ if "edit_id" in st.session_state and st.session_state.edit_id:
                     del st.session_state.edit_id
                     st.rerun()
     else:
-        del st.session_state.edit_id# --- Add Item ---
+        del st.session_state.edit_id
+
+# --- Add Item ---
 with tab2:
     with st.form("add_form", clear_on_submit=True):
         st.subheader("Add Excess Item")
@@ -301,7 +303,7 @@ with tab2:
             quantity = st.number_input("Quantity", min_value=1, value=1)
         with c2:
             location = st.text_input("Location")
-                e_price = st.number_input("Asking Price (enter number only, e.g. 2.00 for $2.00)", min_value=0.0, value=float(er["price"] or 0.0), step=0.01)
+            price = st.number_input("Asking Price (enter number only, e.g. 2.00 for $2.00)", min_value=0.0, value=0.0, step=0.01)
         description = st.text_area("Description")
         notes = st.text_area("Notes (visible to sales)")
         internal_notes = st.text_area("Internal Notes (private)")
