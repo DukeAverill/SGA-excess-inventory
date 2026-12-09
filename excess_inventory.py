@@ -1,13 +1,9 @@
 import streamlit as st
-import sqlite3
+from supabase import create_client
 import pandas as pd
 from datetime import datetime
-import os
 import uuid
 import json
-import smtplib
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 
 # ---------- CONFIG & BRANDING ----------
 st.set_page_config(page_title="SGA Excess Inventory", page_icon="📦", layout="wide")
@@ -25,6 +21,7 @@ st.markdown("""
     .stButton>button:hover { background-color: #1a365d; }
 </style>
 """, unsafe_allow_html=True)
+
 # ---------- SIMPLE PASSWORD ----------
 def check_password():
     if "authenticated" not in st.session_state:
@@ -42,207 +39,130 @@ def check_password():
 
 check_password()
 
-# ---------- SETUP ----------
-UPLOAD_DIR = "uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
-DB_PATH = "excess_inventory.db"
+# ---------- SUPABASE SETUP ----------
+@st.cache_resource
+def get_supabase():
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_KEY"])
 
-EMAIL_ENABLED = False
-SMTP_SERVER = "smtp.gmail.com"
-SMTP_PORT = 587
-SENDER_EMAIL = "your-email@company.com"
-SENDER_PASSWORD = "your-app-password"
-NOTIFY_EMAILS = ["sales@company.com"]
-
-def send_email(subject, body):
-    if not EMAIL_ENABLED:
-        return
-    try:
-        msg = MIMEMultipart()
-        msg["From"] = SENDER_EMAIL
-        msg["To"] = ", ".join(NOTIFY_EMAILS)
-        msg["Subject"] = subject
-        msg.attach(MIMEText(body, "plain"))
-        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT)
-        server.starttls()
-        server.login(SENDER_EMAIL, SENDER_PASSWORD)
-        server.send_message(msg)
-        server.quit()
-    except Exception as e:
-        st.warning(f"Email failed: {e}")
-
-def get_db():
-    return sqlite3.connect(DB_PATH, check_same_thread=False)
-
-def init_db():
-    conn = get_db()
-    c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS inventory (
-        id TEXT PRIMARY KEY,
-        part_number TEXT,
-        brand TEXT,
-        description TEXT,
-        condition TEXT,
-        quantity INTEGER,
-        location TEXT,
-        notes TEXT,
-        internal_notes TEXT,
-        price REAL,
-        images TEXT,
-        added_date TEXT,
-        status TEXT DEFAULT 'available'
-    )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS sold_history (
-        id TEXT PRIMARY KEY,
-        part_number TEXT,
-        brand TEXT,
-        description TEXT,
-        condition TEXT,
-        quantity INTEGER,
-        location TEXT,
-        notes TEXT,
-        internal_notes TEXT,
-        price REAL,
-        images TEXT,
-        sold_date TEXT,
-        sold_by TEXT,
-        sale_notes TEXT
-    )''')
-    conn.commit()
-    conn.close()
-
-init_db()
-
-# Extra safety: make sure tables exist before the UI runs
-try:
-    conn = get_db()
-    conn.execute("SELECT 1 FROM inventory LIMIT 1")
-    conn.close()
-except:
-    init_db()  # Re-create if something went wrong
+supabase = get_supabase()
+BUCKET = "inventory-images"
 
 def save_images(uploaded_files):
-    paths = []
+    urls = []
     if uploaded_files:
         for f in uploaded_files:
             ext = f.name.split('.')[-1].lower()
             if ext in ["jpg", "jpeg", "png", "webp"]:
                 filename = f"{uuid.uuid4()}.{ext}"
-                path = os.path.join(UPLOAD_DIR, filename)
-                with open(path, "wb") as out:
-                    out.write(f.getbuffer())
-                paths.append(path)
-    return paths
+                path = f"items/{filename}"
+                supabase.storage.from_(BUCKET).upload(
+                    path=path,
+                    file=f.getvalue(),
+                    file_options={"content-type": f.type or "image/jpeg"}
+                )
+                public_url = supabase.storage.from_(BUCKET).get_public_url(path)
+                urls.append(public_url)
+    return urls
 
-def add_item(part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_paths):
-    conn = get_db()
-    c = conn.cursor()
-    item_id = str(uuid.uuid4())
-    c.execute('''INSERT INTO inventory 
-                 (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, added_date, status)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-              (item_id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price,
-               json.dumps(image_paths), datetime.now().strftime("%Y-%m-%d %H:%M"), "available"))
-    conn.commit()
-    conn.close()
-    send_email(f"New Excess Item: {part_number}", 
-               f"Part: {part_number}\nBrand: {brand}\nCondition: {condition}\nQty: {quantity}\nLocation: {location}")
+def add_item(part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_urls):
+    data = {
+        "part_number": part_number,
+        "brand": brand,
+        "description": description,
+        "condition": condition,
+        "quantity": quantity,
+        "location": location,
+        "notes": notes,
+        "internal_notes": internal_notes,
+        "price": price,
+        "images": json.dumps(image_urls),
+        "status": "available"
+    }
+    supabase.table("inventory").insert(data).execute()
 
 def get_available(search="", condition_filter=None, location_filter=None):
-    conn = get_db()
-    query = "SELECT * FROM inventory WHERE status = 'available'"
-    params = []
-    if search:
-        query += """ AND (part_number LIKE ? OR brand LIKE ? OR description LIKE ? 
-                      OR location LIKE ? OR notes LIKE ? OR internal_notes LIKE ?)"""
-        s = f"%{search}%"
-        params = [s] * 6
+    query = supabase.table("inventory").select("*").eq("status", "available")
     if condition_filter and condition_filter != "All":
-        query += " AND condition = ?"
-        params.append(condition_filter)
+        query = query.eq("condition", condition_filter)
     if location_filter and location_filter != "All":
-        query += " AND location = ?"
-        params.append(location_filter)
-    df = pd.read_sql_query(query, conn, params=params)
-    conn.close()
+        query = query.eq("location", location_filter)
+    response = query.execute()
+    df = pd.DataFrame(response.data)
+    if search and not df.empty:
+        search = search.lower()
+        mask = (
+            df["part_number"].fillna("").str.lower().str.contains(search) |
+            df["brand"].fillna("").str.lower().str.contains(search) |
+            df["description"].fillna("").str.lower().str.contains(search) |
+            df["location"].fillna("").str.lower().str.contains(search) |
+            df["notes"].fillna("").str.lower().str.contains(search) |
+            df["internal_notes"].fillna("").str.lower().str.contains(search)
+        )
+        df = df[mask]
     return df
 
 def get_distinct_locations():
-    try:
-        conn = get_db()
-        df = pd.read_sql_query(
-            "SELECT DISTINCT location FROM inventory WHERE status = 'available' AND location IS NOT NULL AND location != ''",
-            conn
-        )
-        conn.close()
-        locs = sorted(df["location"].dropna().tolist())
-        return ["All"] + locs
-    except Exception:
-        # Table doesn't exist yet or DB is empty — return a safe default
-        return ["All"]
+    response = supabase.table("inventory").select("location").eq("status", "available").execute()
+    locs = sorted(set(r["location"] for r in response.data if r.get("location")))
+    return ["All"] + locs
 
 def update_quantity(item_id, new_qty):
     if new_qty < 1:
-        # Auto-remove if quantity hits 0
         mark_sold(item_id, "System", "Quantity reduced to 0", sold_qty=0, force_delete=True)
         return
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (new_qty, item_id))
-    conn.commit()
-    conn.close()
+    supabase.table("inventory").update({"quantity": new_qty}).eq("id", item_id).execute()
 
 def mark_sold(item_id, sold_by, sale_notes, sold_qty=None, force_delete=False):
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("SELECT * FROM inventory WHERE id = ?", (item_id,))
-    item = c.fetchone()
+    item = supabase.table("inventory").select("*").eq("id", item_id).execute().data
     if not item:
-        conn.close()
         return
-    current_qty = item[5]
+    item = item[0]
+    current_qty = item["quantity"]
     if sold_qty is None or sold_qty <= 0:
         sold_qty = current_qty
     sold_qty = min(sold_qty, current_qty)
 
-    # Record in sold history
-    hist_id = str(uuid.uuid4())
-    c.execute('''INSERT INTO sold_history 
-                 (id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, images, sold_date, sold_by, sale_notes)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-              (hist_id, item[1], item[2], item[3], item[4], sold_qty, item[6], item[7], item[8], item[9], item[10],
-               datetime.now().strftime("%Y-%m-%d %H:%M"), sold_by, sale_notes))
+    hist = {
+        "part_number": item["part_number"],
+        "brand": item["brand"],
+        "description": item["description"],
+        "condition": item["condition"],
+        "quantity": sold_qty,
+        "location": item["location"],
+        "notes": item["notes"],
+        "internal_notes": item["internal_notes"],
+        "price": item["price"],
+        "images": item["images"],
+        "sold_by": sold_by,
+        "sale_notes": sale_notes
+    }
+    supabase.table("sold_history").insert(hist).execute()
 
     remaining = current_qty - sold_qty
     if remaining <= 0 or force_delete:
-        c.execute("DELETE FROM inventory WHERE id = ?", (item_id,))
+        supabase.table("inventory").delete().eq("id", item_id).execute()
     else:
-        c.execute("UPDATE inventory SET quantity = ? WHERE id = ?", (remaining, item_id))
+        supabase.table("inventory").update({"quantity": remaining}).eq("id", item_id).execute()
 
-    conn.commit()
-    conn.close()
-    send_email(f"Item Sold: {item[1]}", 
-               f"Part {item[1]} ({item[2]}) — Qty sold: {sold_qty} by {sold_by}.\nNotes: {sale_notes}")
-
-def update_item(item_id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_paths=None):
-    conn = get_db()
-    c = conn.cursor()
-    if image_paths is not None:
-        c.execute('''UPDATE inventory SET part_number=?, brand=?, description=?, condition=?, quantity=?, 
-                     location=?, notes=?, internal_notes=?, price=?, images=? WHERE id=?''',
-                  (part_number, brand, description, condition, quantity, location, notes, internal_notes, price, json.dumps(image_paths), item_id))
-    else:
-        c.execute('''UPDATE inventory SET part_number=?, brand=?, description=?, condition=?, quantity=?, 
-                     location=?, notes=?, internal_notes=?, price=? WHERE id=?''',
-                  (part_number, brand, description, condition, quantity, location, notes, internal_notes, price, item_id))
-    conn.commit()
-    conn.close()
+def update_item(item_id, part_number, brand, description, condition, quantity, location, notes, internal_notes, price, image_urls=None):
+    data = {
+        "part_number": part_number,
+        "brand": brand,
+        "description": description,
+        "condition": condition,
+        "quantity": quantity,
+        "location": location,
+        "notes": notes,
+        "internal_notes": internal_notes,
+        "price": price
+    }
+    if image_urls is not None:
+        data["images"] = json.dumps(image_urls)
+    supabase.table("inventory").update(data).eq("id", item_id).execute()
 
 def get_sold():
-    conn = get_db()
-    df = pd.read_sql_query("SELECT * FROM sold_history ORDER BY sold_date DESC", conn)
-    conn.close()
-    return df
+    response = supabase.table("sold_history").select("*").order("sold_date", desc=True).execute()
+    return pd.DataFrame(response.data)
 
 # ---------- UI ----------
 st.title("Excess Inventory Clearance")
@@ -252,7 +172,6 @@ tab1, tab2, tab3 = st.tabs(["📋 Available", "➕ Add Item", "📜 Sold History
 
 # --- Available ---
 with tab1:
-    # Filters
     col_f1, col_f2, col_f3 = st.columns(3)
     with col_f1:
         condition_filter = st.selectbox("Condition", ["All", "New", "Used", "Incomplete"], key="cond_filter")
@@ -264,24 +183,18 @@ with tab1:
 
     df = get_available(search, condition_filter, location_filter)
 
-    # Stats dashboard
     if not df.empty:
         total_items = len(df)
         total_qty = int(df["quantity"].sum())
         total_value = (df["price"].fillna(0) * df["quantity"]).sum()
-        st.markdown(f"""
-        **📊 Snapshot:** {total_items} items • {total_qty} total units • Estimated value: **${total_value:,.2f}**
-        """)
+        st.markdown(f"**📊 Snapshot:** {total_items} items • {total_qty} total units • Estimated value: **${total_value:,.2f}**")
     else:
         st.info("No items match the current filters.")
 
-    col_export, _ = st.columns([1, 4])
-    with col_export:
-        if not df.empty:
-            csv = df.to_csv(index=False).encode('utf-8')
-            st.download_button("📥 Export Available (CSV)", csv, "available_inventory.csv", "text/csv")
-
     if not df.empty:
+        csv = df.to_csv(index=False).encode('utf-8')
+        st.download_button("📥 Export Available (CSV)", csv, "available_inventory.csv", "text/csv")
+
         st.write(f"**{len(df)} item(s)**")
         for _, row in df.iterrows():
             images = json.loads(row["images"]) if row["images"] else []
@@ -307,7 +220,6 @@ with tab1:
                     if row["internal_notes"]:
                         st.caption(f"🔒 Internal: {row['internal_notes']}")
                 with cols[2]:
-                    # Quantity adjust
                     qcol1, qcol2, qcol3 = st.columns(3)
                     with qcol1:
                         if st.button("➖", key=f"minus_{row['id']}"):
@@ -320,12 +232,10 @@ with tab1:
                             update_quantity(row["id"], row["quantity"] + 1)
                             st.rerun()
 
-                    # Edit button
                     if st.button("✏️ Edit", key=f"edit_{row['id']}"):
                         st.session_state.edit_id = row["id"]
                         st.rerun()
 
-                    # Mark Sold form (partial quantity)
                     with st.form(key=f"sold_{row['id']}"):
                         sold_by = st.text_input("Sold by", key=f"by_{row['id']}")
                         sale_notes = st.text_input("Sale notes", key=f"sn_{row['id']}")
@@ -338,12 +248,10 @@ with tab1:
                             else:
                                 st.error("Enter who sold it")
 
-# Edit form (shown when an item is selected for editing)
+# Edit form
 if "edit_id" in st.session_state and st.session_state.edit_id:
     edit_id = st.session_state.edit_id
-    conn = get_db()
-    edit_row = pd.read_sql_query("SELECT * FROM inventory WHERE id = ?", conn, params=(edit_id,))
-    conn.close()
+    edit_row = pd.DataFrame(supabase.table("inventory").select("*").eq("id", edit_id).execute().data)
     if not edit_row.empty:
         er = edit_row.iloc[0]
         st.subheader(f"✏️ Editing: {er['part_number']}")
@@ -368,11 +276,11 @@ if "edit_id" in st.session_state and st.session_state.edit_id:
                     if not e_part.strip():
                         st.error("Part number is required")
                     else:
-                        new_paths = None
+                        new_urls = None
                         if e_uploaded:
-                            new_paths = save_images(e_uploaded)
+                            new_urls = save_images(e_uploaded)
                         update_item(edit_id, e_part.strip(), e_brand, e_description, e_condition, int(e_quantity),
-                                    e_location, e_notes, e_internal, e_price if e_price > 0 else None, new_paths)
+                                    e_location, e_notes, e_internal, e_price if e_price > 0 else None, new_urls)
                         st.success("Item updated!")
                         del st.session_state.edit_id
                         st.rerun()
@@ -405,9 +313,9 @@ with tab2:
             if not part_number.strip():
                 st.error("Part number is required")
             else:
-                paths = save_images(uploaded_files)
+                urls = save_images(uploaded_files)
                 add_item(part_number.strip(), brand, description, condition, int(quantity), 
-                         location, notes, internal_notes, price if price > 0 else None, paths)
+                         location, notes, internal_notes, price if price > 0 else None, urls)
                 st.success("Item added!")
                 st.rerun()
 
